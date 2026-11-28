@@ -1,0 +1,381 @@
+import { agent_loop } from "std/agent/loop"
+import { agent_preset } from "std/agent/presets"
+import { install_binder_after_preflight, release_agent_infra_defaults } from "./llm_defaults"
+import {
+  ReleaseAgentEvidenceDecision,
+  release_agent_evidence_decision,
+  release_analysis_evidence_decision,
+} from "./release_agent_evidence"
+import { AgentReviewAttemptRecord, agent_review_execute } from "./release_review_loop"
+import {
+  agent_transcript_context_metadata,
+  release_compaction_policy,
+  summary_projection_policy,
+  tool_repair_projection_policy,
+} from "./transcript_context"
+import {
+  agent_artifact_paths,
+  agent_review_attempt_selection,
+  persist_agent_changelog,
+  release_review_attempt_with_evidence,
+  release_review_post_turn,
+  release_session_id,
+  release_tools,
+  validate_agent_attempt,
+} from "release_agent_tools"
+import { ReleaseAnalysis, compact_agent_analysis } from "release_analysis"
+import { prompt_asset } from "release_runtime"
+
+// Model label recorded for agent infra defaults when running with --mock.
+const MOCK_AGENT_MODEL = "claude-sonnet-4-7"
+
+/**
+ * Bounded turn budget for release review roles.
+ *
+ * The evidence role needs room for two distinct repository observations, the
+ * post-turn callback that replaces the prompt and disables tools, and the
+ * final audit response. Some planners gather the two evidence classes in
+ * separate turns and spend one turn correcting or narrowing a read. A
+ * four-turn initial budget can therefore stop immediately before the
+ * fail-closed finalization turn even though the evidence receipt is complete.
+ */
+pub fn release_agent_iteration_budget(require_tool_evidence: bool) -> dict {
+  if require_tool_evidence {
+    // expose_decisions keeps the requested max (12) in the receipt. Harn
+    // adaptive mode only extends when a turn made progress; a tool-less
+    // attempt that produced no text is not progress, so the budget staying
+    // at `initial` is the intended reading of #965, not a clamp.
+    return {mode: "adaptive", initial: 6, max: 12, extend_by: 2, expose_decisions: true}
+  }
+  return {mode: "fixed", initial: 1, max: 1, extend_by: 0}
+}
+
+pub type ReleaseAgentReviewResult = {
+  text: string,
+  attempts: list<dict>,
+  validation_findings: list<string>,
+  draft_changelog: string?,
+  artifacts: dict,
+  // Whether the final attempt closed its typed observation contract. Callers
+  // that relax a finding must consult this rather than inferring completeness
+  // from a short findings list.
+  evidence_complete: bool,
+}
+
+fn run_release_agent_loop(
+  harness: Harness,
+  cfg: any,
+  analysis: any,
+  system: any,
+  prompt: any,
+  run_id: any,
+  require_tool_evidence: any,
+  session_suffix: any,
+  prior_evidence: ReleaseAgentEvidenceDecision?,
+  audit_tools: any,
+) -> dict {
+  const paths = agent_artifact_paths(harness.fs, run_id)
+  const evidence_cell = harness.runtime.shared_cell(
+    {
+      scope: "process",
+      key: "release-agent-evidence:${run_id}:${session_suffix}",
+      initial: prior_evidence?.observations ?? [],
+    },
+  )
+  const role = if require_tool_evidence {
+    "audit"
+  } else {
+    "summary"
+  }
+  const raw_tools = if require_tool_evidence {
+    audit_tools
+  } else {
+    tool_registry()
+  }
+  // Compose the natural-language tool binder (no-op when the binder is
+  // disabled or no tools are registered) so the planner's tool calls get
+  // canonicalized via Cerebras GPT-OSS-120B by default. The summary-style
+  // call (`tool_choice: "none"`) makes no tool calls; install_binder is
+  // still safe because the binder layer only fires when tools have
+  // schemas and `_nl_intent` arrives in the call.
+  const binder = install_binder_after_preflight(
+    harness,
+    harness.clock,
+    raw_tools,
+    cfg.planner_preflight,
+  )
+  const compaction_policy = if require_tool_evidence {
+    release_compaction_policy(harness.agent, "audit")
+  } else {
+    release_compaction_policy(harness.agent, "validation_repair")
+  }
+  const projection_policy = if require_tool_evidence {
+    tool_repair_projection_policy()
+  } else {
+    summary_projection_policy(4)
+  }
+  const session_id = release_session_id(harness.env, cfg, analysis, run_id) + session_suffix
+  let options = agent_preset(
+    harness,
+    role,
+    {
+      ...release_agent_infra_defaults(cfg, MOCK_AGENT_MODEL),
+      // The evidence-gathering role must emit the audit prose AND a complete
+      // draft changelog in its final turn. The largest observed audit used
+      // 1,113 completion tokens against this cap -- 54% -- so nothing has
+      // truncated yet (every observed finish reason is `stop`, never
+      // `length`). This is headroom, not a fix for an observed truncation:
+      // one long release is what stands between 54% and a clipped changelog,
+      // and a clipped changelog is a content finding that fails the cut.
+      max_tokens: if require_tool_evidence {
+        6000
+      } else {
+        8000
+      },
+      tools: binder.tools,
+      tool_caller: binder.tool_caller,
+      iteration_budget: release_agent_iteration_budget(require_tool_evidence),
+      turn_policy: {allow_done_sentinel: false, max_prose_chars: 30000},
+      post_turn_callback: if require_tool_evidence {
+        { payload ->
+          release_review_post_turn(
+            pick(harness, ["fs", "runtime"]),
+            payload,
+            analysis,
+            evidence_cell,
+          )
+        }
+      } else {
+        nil
+      },
+      compaction: {strategy: "hybrid", keep_last_n: 8, policy: compaction_policy},
+      transcript_projection: projection_policy,
+      session_id: session_id,
+      llm_transcript_dir: paths.llm_transcript_dir,
+    },
+  )
+  // Single-turn finalize budget. Sized for a comprehensive
+  // `## Unreleased` rewrite (20+ bullets); earlier 2200 cap
+  // truncated drafts mid-sentence on substantial releases.
+  if !require_tool_evidence {
+    options = {...options, tool_choice: "none"}
+  }
+  const result = try {
+    agent_loop(harness, prompt, system, options)
+  } catch (error) {
+    try {
+      harness.agent.close(session_id, {reason: "error", detail: to_string(error)})
+    } catch (_close_error) {
+      nil
+    }
+    throw error
+  }
+  try {
+    harness.agent.close(session_id, {reason: result?.status ?? "completed"})
+  } catch (_close_error) {
+    nil
+  }
+  if result == nil {
+    throw "release agent loop returned no result"
+  }
+  if !require_tool_evidence {
+    return result
+  }
+  const evidence = release_agent_evidence_decision(
+    harness.runtime.shared_get(evidence_cell) ?? [],
+    {dispatch: []},
+    analysis,
+  )
+  return result + {release_agent_evidence: evidence}
+}
+
+fn persist_agent_artifacts(
+  fs: HarnessFs,
+  run_id: any,
+  result: any,
+  attempts: any,
+  validation_findings: any,
+) {
+  const paths = agent_artifact_paths(fs, run_id)
+  fs.mkdir(paths.out_dir, true)
+  fs.write_text(
+    paths.raw_result_json,
+    json_stringify({attempts: attempts, final_result: result}) + "\n",
+  )
+  fs.write_text(paths.trace_json, json_stringify(result.trace ?? {}) + "\n")
+  const transcript_context = agent_transcript_context_metadata(result)
+  fs.write_text(paths.transcript_context_json, json_stringify(transcript_context) + "\n")
+  return {
+    raw_result_json: paths.raw_result_json,
+    trace_json: paths.trace_json,
+    transcript_context_json: paths.transcript_context_json,
+    llm_transcript_jsonl: paths.llm_transcript_jsonl,
+    draft_changelog_md: paths.draft_changelog_md,
+    transcript_context: transcript_context,
+    validation_findings: validation_findings,
+  }
+}
+
+pub fn agent_review(
+  harness: Harness,
+  cfg: dict,
+  analysis: ReleaseAnalysis,
+  run_id: string,
+) -> ReleaseAgentReviewResult {
+  if cfg.mock {
+    harness.llm.mock_clear()
+    harness.llm.mock_enqueue(
+      {
+        text: "I will inspect the mocked release evidence.",
+        tool_calls: [
+          {
+            id: "run_1",
+            name: "release_run",
+            arguments: {argv: ["git", "log", "--oneline", "v0.7.52..HEAD", "--max-count=30"]},
+          },
+        ],
+      },
+    )
+    harness.llm.mock_enqueue(
+      {
+        text: "I will inspect one concrete release file.",
+        tool_calls: [{id: "read_1", name: "release_read", arguments: {path: "CHANGELOG.md"}}],
+      },
+    )
+    const mock_final = {
+      text:
+        "Audit:\n- Version/readiness: v0.7.53 matches the mocked release analysis.\n- CHANGELOG coverage: the draft keeps the prepared v0.7.53 release note focused on the mocked one-PR handoff.\n- First post-tag commit: abc1234 release: consolidate harn release PR flow.\n- Release risks: no mocked blocking risks after the read-only evidence pass.\n- Next command: scripts/with_env.sh harn run --no-sandbox release_harn.harn -- --mode ship-pr --agent --yes-live-release.\n\nBEGIN_DRAFT_CHANGELOG\n## v0.7.53\n\n### Changed\n\n- **Consolidated release flow.** Exercises the mocked one-PR release path and auto-merge handoff.\nEND_DRAFT_CHANGELOG",
+    }
+    harness.llm.mock_enqueue(mock_final)
+    harness.llm.mock_enqueue(mock_final)
+    harness.llm.mock_enqueue(mock_final)
+    harness.llm.mock_enqueue(mock_final)
+  }
+  const fixup_mode = analysis.fixup_mode ?? false
+  const system = if fixup_mode {
+    harness.fs.render_prompt(
+      prompt_asset(harness.fs, "release_fixup_system.harn.prompt"),
+      {
+        target_version: analysis.next_version,
+        fixup_tag: analysis.fixup_tag ?? "",
+        fixup_pr_url: analysis.fixup_pr_url ?? "",
+        base_branch: analysis.base_branch,
+        candidate_tree_notes: analysis.release_notes_scope == "candidate_tree",
+      },
+    )
+  } else {
+    harness.fs.render_prompt(prompt_asset(harness.fs, "release_agent_system.harn.prompt"), {})
+  }
+  const prompt = if fixup_mode {
+    harness.fs.render_prompt(
+      prompt_asset(harness.fs, "release_fixup_user.harn.prompt"),
+      {
+        analysis_json: json_stringify(compact_agent_analysis(analysis)),
+        target_version: analysis.next_version,
+        fixup_tag: analysis.fixup_tag ?? "",
+        recovery_oid: analysis.fixup_publication?.head_oid ?? "",
+        release_branch: analysis.expected_branch,
+        base_branch: analysis.base_branch,
+        candidate_tree_notes: analysis.release_notes_scope == "candidate_tree",
+      },
+    )
+  } else {
+    harness.fs.render_prompt(
+      prompt_asset(harness.fs, "release_agent_user.harn.prompt"),
+      {analysis_json: json_stringify(compact_agent_analysis(analysis))},
+    )
+  }
+  // Construct repo-scoped tools after the parent pipeline has validated the
+  // checkout. Workflow attempt executors consume these prepared capabilities
+  // instead of re-probing filesystem visibility from their child context.
+  const audit_tools = release_tools(harness, cfg, run_id)
+  // Run the validate->repair-with-feedback loop on harn's canonical
+  // `workflow_run_repair` primitive (inline executor + retry-context feedback)
+  // instead of a hand-rolled while loop. The executor owns each attempt: it
+  // selects the initial vs. repair system/prompt off `ctx.attempt` (threading
+  // the prior attempt's findings via `ctx.prior_findings`/`ctx.prior_text`),
+  // runs the agent, validates, and returns a "failed" branch while findings
+  // remain — which is what drives the primitive's retry up to 3 attempts.
+  const review = agent_review_execute(
+    harness,
+    {
+      task: prompt,
+      max_attempts: 3,
+      run_attempt: { ctx ->
+        const selection = agent_review_attempt_selection(harness.fs, ctx, analysis, system, prompt)
+        const prior_evidence: ReleaseAgentEvidenceDecision? = ctx.prior_verification?.raw_result
+          ?.release_review_evidence?.decision
+          ?? ctx.prior_verification?.raw_result?.release_agent_evidence
+          ?? release_analysis_evidence_decision(analysis)
+        const attempt_result = run_release_agent_loop(
+          harness,
+          cfg,
+          analysis,
+          selection.system,
+          selection.prompt,
+          run_id,
+          selection.require_tool_evidence,
+          selection.session_suffix,
+          prior_evidence,
+          audit_tools,
+        )
+        return release_review_attempt_with_evidence(
+          ctx.prior_verification?.raw_result,
+          attempt_result,
+        )
+      },
+      validate: { attempt_result, attempt_text ->
+        validate_agent_attempt(analysis, attempt_result, attempt_text)
+      },
+      make_record: { name, attempt_text, findings, attempt_result ->
+        agent_attempt_record(name, attempt_text, findings, attempt_result)
+      },
+    },
+  )
+  const result = review.final_result
+  const text = review.text
+  const validation_findings = review.validation_findings
+  const attempts = review.attempts
+  // Agent prose is advisory. If the bounded repair loop remains invalid, do
+  // not persist a draft that downstream release-note selection could apply;
+  // the deterministic notes projection remains the fallback.
+  const draft_changelog = if len(validation_findings) == 0 {
+    persist_agent_changelog(harness.fs, run_id, text, analysis.next_version)
+  } else {
+    nil
+  }
+  const artifacts = persist_agent_artifacts(
+    harness.fs,
+    run_id,
+    result,
+    attempts,
+    validation_findings,
+  )
+  return {
+    text: text,
+    attempts: attempts,
+    validation_findings: validation_findings,
+    draft_changelog: draft_changelog,
+    artifacts: artifacts,
+    evidence_complete: result?.release_review_evidence?.decision?.complete
+      ?? result?.release_agent_evidence?.complete
+      ?? false,
+  }
+}
+
+fn agent_attempt_record(
+  name: string,
+  text: string,
+  validation_findings: list<string>,
+  result: dict,
+) -> AgentReviewAttemptRecord {
+  return {
+    name: name,
+    text: text,
+    validation_findings: validation_findings,
+    llm: result.llm ?? {},
+    tools: result.tools ?? {},
+    status: result.status ?? "",
+    transcript_context: agent_transcript_context_metadata(result),
+  }
+}
