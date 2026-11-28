@@ -1,0 +1,182 @@
+import {
+  FleetReviewFinding,
+  fleet_answer_review_findings,
+  fleet_review_answer_marker,
+  fleet_review_findings,
+  fleet_review_findings_from_threads,
+  fleet_review_reply_body,
+  fleet_review_standing,
+} from "../lib/fleet_review_findings"
+import { GithubClientOptions } from "harn-github-connector/default"
+
+const API = "https://fleet-review-findings.test"
+
+const HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+const NEW_HEAD = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+fn options() -> GithubClientOptions {
+  return {
+    api_base_url: API,
+    installation_token: "review-findings-fixture",
+    retry: {max_attempts: 1},
+  }
+}
+
+fn thread(
+  id: string,
+  author: string,
+  comment_id: int,
+  resolved: bool = false,
+  latest: string = "",
+) {
+  return {
+    id: id,
+    isResolved: resolved,
+    path: "src/lib.rs",
+    line: 12,
+    comments: {
+      nodes: [
+        {
+          databaseId: comment_id,
+          author: {login: author},
+          body: "**issue** · blocking: the update drops a field",
+          url: "https://github.com/owner/consumer/pull/7#discussion_r" + to_string(comment_id),
+        },
+      ],
+    },
+    latest: {nodes: [{body: latest}]},
+  }
+}
+
+fn finding(comment_id: int, answered: string? = nil) -> FleetReviewFinding {
+  const base: FleetReviewFinding = {
+    thread_id: "T" + to_string(comment_id),
+    comment_id: comment_id,
+    path: "src/lib.rs",
+    line: 12,
+    body: "**issue** · blocking: the update drops a field",
+    url: "https://github.com/owner/consumer/pull/7#discussion_r" + to_string(comment_id),
+  }
+  return if answered == nil {
+    base
+  } else {
+    base + {answered_head: answered ?? ""}
+  }
+}
+
+/** Only the reviewer's open threads are findings; a person's thread is theirs. */
+pipeline test_only_unresolved_reviewer_threads_are_findings() {
+  const found = fleet_review_findings_from_threads(
+    [
+      thread("T1", "github-actions", 101),
+      thread("T2", "github-actions", 102, true),
+      thread("T3", "someone", 103),
+      thread("T4", "github-actions", 0),
+      thread("T5", "github-actions", 105, false, "fixed " + fleet_review_answer_marker(HEAD)),
+    ],
+  )
+  assert_eq(found.map({ row -> row.comment_id }).to_list(), [101, 105])
+  assert_eq(found[0]?.answered_head, nil)
+  assert_eq(found[1]?.answered_head, HEAD)
+}
+
+/** A finding answered at the current head is escalated; any head change reopens it. */
+pipeline test_standing_separates_unanswered_from_escalated_at_this_head() {
+  assert_eq(fleet_review_standing([], HEAD).state, "none")
+  const mixed = fleet_review_standing([finding(1, HEAD), finding(2)], HEAD)
+  assert_eq(mixed.state, "unanswered")
+  assert_eq(mixed.findings.map({ row -> row.comment_id }).to_list(), [2])
+  assert_eq(fleet_review_standing([finding(1, HEAD), finding(2, HEAD)], HEAD).state, "escalated")
+  // The fleet answered at an older head and the branch moved since: answer again.
+  assert_eq(fleet_review_standing([finding(1, NEW_HEAD)], HEAD).state, "unanswered")
+}
+
+/** Every reply carries the head it answered at, which is what the next round reads. */
+pipeline test_reply_names_the_head_it_answered_at() {
+  const repaired = fleet_review_reply_body(
+    {status: "repaired", head_sha: NEW_HEAD, reason: "validated_published_and_auto_merge_armed"},
+    HEAD,
+  )
+  assert(contains(repaired, NEW_HEAD))
+  assert(contains(repaired, fleet_review_answer_marker(NEW_HEAD)))
+  const escalated = fleet_review_reply_body(
+    {status: "escalated", reason: "validation_attempts_exhausted"},
+    HEAD,
+  )
+  assert(contains(escalated, "validation_attempts_exhausted"))
+  assert(contains(escalated, fleet_review_answer_marker(HEAD)))
+  // The parse and the marker are one contract: a reply the fleet wrote reads back.
+  assert_eq(
+    fleet_review_findings_from_threads([thread("T", "github-actions", 9, false, escalated)])[0]
+      ?.answered_head,
+    HEAD,
+  )
+}
+
+pipeline test_the_thread_read_refuses_a_second_page(harness: Harness) {
+  harness.testing.http_mock_clear()
+  harness.testing.http_mock(
+    "POST",
+    API + "/graphql",
+    {
+      status: 200,
+      body: json_stringify(
+        {
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: {hasNextPage: false},
+                  nodes: [thread("T1", "github-actions", 101)],
+                },
+              },
+            },
+          },
+        },
+      ),
+    },
+  )
+  const read = fleet_review_findings(harness, "owner/consumer", 7, options())
+  assert_eq(unwrap(read).map({ row -> row.comment_id }).to_list(), [101])
+  harness.testing.http_mock_clear()
+  harness.testing.http_mock(
+    "POST",
+    API + "/graphql",
+    {
+      status: 200,
+      body: json_stringify(
+        {
+          data: {
+            repository: {pullRequest: {reviewThreads: {pageInfo: {hasNextPage: true}, nodes: []}}},
+          },
+        },
+      ),
+    },
+  )
+  assert(is_err(fleet_review_findings(harness, "owner/consumer", 7, options())))
+}
+
+pipeline test_each_finding_gets_one_reply_and_a_failed_reply_is_reported(harness: Harness) {
+  harness.testing.http_mock_clear()
+  harness.testing.http_mock(
+    "POST",
+    API + "/repos/owner/consumer/pulls/7/comments/101/replies",
+    {status: 201, body: json_stringify({id: 1})},
+  )
+  harness.testing.http_mock(
+    "POST",
+    API + "/repos/owner/consumer/pulls/7/comments/102/replies",
+    {status: 422, body: json_stringify({message: "Validation Failed"})},
+  )
+  const replies = fleet_answer_review_findings(
+    harness,
+    "owner/consumer",
+    7,
+    [finding(101), finding(102)],
+    {status: "escalated", reason: "repair_disabled_by_update_contract"},
+    HEAD,
+    options(),
+  )
+  assert_eq(replies.map({ reply -> reply.posted }).to_list(), [true, false])
+}
