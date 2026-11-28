@@ -1,0 +1,343 @@
+import {
+  CommandResult,
+  command_output_text,
+  command_result_fail,
+  command_result_ok,
+} from "std/command"
+import { EMPTY_AUDIT_FINDING, NO_VISIBLE_AUDIT_FINDING } from "./release_audit"
+
+const PRE_TAG_BINARY_TARGET = "x86_64-unknown-linux-gnu"
+
+pub type ReleaseFailureExplanation = {headline: string, next: string}
+
+pub type ReleaseRecordedStep = {
+  name: string,
+  command: string | list<string>,
+  success: bool,
+  status: string,
+  exit_code: int,
+  cwd: string,
+  stdout: string,
+  stderr: string,
+  classification: string,
+  recovery_hint: string,
+}
+
+/**
+ * The artifact harn publishes for one measured revision.
+ *
+ * Source-qualified because a benchmark dispatch's run head SHA is the policy
+ * ref, not the revision it measured: run metadata alone cannot answer whether
+ * an exact commit has already been built. The artifact's existence can, which
+ * is what lets a repeat attempt reuse a measurement instead of spending
+ * another ~40-minute Linux build reproducing it.
+ *
+ * harn owns the name (`.github/workflows/build-release-binaries.yml`). A
+ * rename there is invisible here in the same way a step rename was, except the
+ * consequence is a redundant build rather than a false verdict.
+ */
+pub fn pre_tag_binary_size_report_artifact(source_sha: string) -> string {
+  return "harn-binary-size-${PRE_TAG_BINARY_TARGET}-${lowercase(trim(source_sha))}"
+}
+
+/**
+ * Repository-owned trust root for both maintainer and hosted-bot release tags.
+ *
+ * The keys are configuration in the Harn repository, not release-harness
+ * policy. Supplying the path explicitly prevents recovery and cleanup from
+ * inheriting a laptop's unrelated allowed-signers file.
+ */
+pub const HARN_RELEASE_ALLOWED_SIGNERS_FILE = ".github/release-bot-allowed-signers"
+
+/** Build git subcommand args for verifying a release tag against Harn policy. */
+pub fn release_tag_verify_git_args(tag: string) -> list<string> {
+  return [
+    "-c",
+    "gpg.ssh.allowedSignersFile=${HARN_RELEASE_ALLOWED_SIGNERS_FILE}",
+    "verify-tag",
+    "--raw",
+    tag,
+  ]
+}
+
+/** Deterministic signed-tag command adapter for release mock rehearsals. */
+pub fn mock_release_tag_command(command: string, verify_fail: bool) -> CommandResult? {
+  if contains(command, "git tag -s") {
+    return command_result_ok("")
+  }
+  if contains(command, "verify-tag --raw") {
+    if verify_fail {
+      return command_result_fail(1, "error: no signature found\n")
+    }
+    return command_result_ok(
+      "Good git signature for v0.7.53 with ED25519 key SHA256:Vf3ne/4ERhdAwPTfWNGNE0dIYy9hH7tiHtiL2Lz46MU\n",
+    )
+  }
+  return nil
+}
+
+/** Return true when a push failure is only a green-test pre-push wall-clock budget timeout. */
+pub fn push_hook_budget_exceeded(command: string, r: CommandResult) -> bool {
+  if r.success || !starts_with(command, "git push ") {
+    return false
+  }
+  const out = lowercase(command_output_text(r))
+  const hook_like = contains(out, "pre-push") || contains(out, "pre push")
+    || contains(out, "hook")
+  const budget_like = contains(out, "budget") || contains(out, "timed out")
+    || contains(out, "timeout")
+    || contains(out, "exceeded")
+  const green_like = contains(out, "passed") || contains(out, "test result: ok")
+    || contains(out, "0 failed")
+    || contains(out, "/3187")
+    || contains(out, "3187/3187")
+  return hook_like && budget_like && green_like
+}
+
+/** Classify a side-effecting release command result for audit and recovery handling. */
+pub fn step_classification(command: string, r: CommandResult) -> string {
+  if r.success {
+    return "ok"
+  }
+  if push_hook_budget_exceeded(command, r) {
+    return "push_hook_budget_exceeded_after_green_tests"
+  }
+  if contains(command, "lint-md") || contains(command, "markdownlint-cli2") {
+    return "generated_markdown_lint_failed"
+  }
+  if contains(command, "check-cli-aot") {
+    return "generated_cli_aot_failed"
+  }
+  if starts_with(command, "git push ") {
+    return "push_failed"
+  }
+  return "command_failed"
+}
+
+/** Return operator-facing recovery advice for known release command failure classes. */
+pub fn step_recovery_hint(command: string, r: CommandResult) -> string {
+  if push_hook_budget_exceeded(command, r) {
+    return "Tests reported green before the pre-push hook exceeded its wall-clock budget. The hook has nothing left to prove, so retry with `git push --no-verify` and keep both attempts in the run artifacts."
+  }
+  if !r.success && starts_with(command, "git push ") {
+    return "Push failed for a reason that was not classified as a green-test hook budget timeout. Keep the release branch and commit, inspect stdout/stderr in the run artifacts, then rerun or push manually after fixing the hook failure."
+  }
+  if !r.success && (contains(command, "lint-md") || contains(command, "markdownlint-cli2")) {
+    return "Generated markdown failed the repository markdown lint. Let the recovery agent edit the generated release diff, then retry the same lint command before committing."
+  }
+  if !r.success && contains(command, "check-cli-aot") {
+    return "Committed CLI AOT bytecode does not match the reconciled Harn version or sources. Run `make gen-cli-aot`, review the generated artifact diff, then retry `make check-cli-aot` before committing."
+  }
+  return ""
+}
+
+/**
+ * Plain-language, jargon-free explanation of a failed release step for the
+ * operator-facing run summary. The raw `step.name` (e.g.
+ * `agent-review-validation`) and numeric exit status assume knowledge of the
+ * harness internals; this maps the known failure points to a sentence that
+ * says what broke and what to do next. Returns `{headline, next}` where
+ * `next` may be empty.
+ */
+/** Return a failed step's captured output, for classifying which failure it was. */
+fn step_failure_details(step: dict) -> string {
+  return trim((step?.stdout ?? "") + "\n" + (step?.stderr ?? ""))
+}
+
+pub fn release_failure_explanation(step: dict) -> ReleaseFailureExplanation {
+  const name = step.name ?? ""
+  const cls = step.classification ?? ""
+  const hint = trim(step.recovery_hint ?? "")
+  if contains(name, "agent-review") {
+    // Two failures reach this step and they need opposite remediations. Telling
+    // an operator to check provider credentials when the model answered fine and
+    // the audit merely failed validation sends them to the wrong system, so key
+    // the message on the findings the validator actually emitted.
+    const details = step_failure_details(step)
+    if contains(details, NO_VISIBLE_AUDIT_FINDING) || contains(details, EMPTY_AUDIT_FINDING) {
+      return {
+        headline: "the release-readiness review never produced a usable audit",
+        next:
+          "The review model returned no final audit text—usually a provider auth/rate-limit error or an empty response. Check the `planner` line, confirm the configured env files contain the required key, then rerun with `scripts/with_env.sh harn run --no-sandbox release_harn.harn`.",
+      }
+    }
+    return {
+      headline: "the release-readiness review produced an audit that failed validation",
+      next:
+        "The model answered; the audit it wrote did not satisfy the release-audit contract. Provider credentials are not implicated. Read the validation findings printed above—each one names the exact problem—then fix the audit prompt or the contract and rerun with `scripts/with_env.sh harn run --no-sandbox release_harn.harn`.",
+    }
+  }
+  if contains(name, "prepare") {
+    return {
+      headline: "the prepare step failed (cargo audit, publish dry-run, or version/CHANGELOG bump)",
+      next:
+        "Open the prepare live log printed above and scroll to the first failing check, fix it on `main`, then re-run.",
+    }
+  }
+  if cls == "push_hook_budget_exceeded_after_green_tests" {
+    return {
+      headline: "the pre-push hook ran out of wall-clock budget after tests were already green",
+      next: hint,
+    }
+  }
+  if cls == "push_failed" || contains(name, "push") {
+    return {headline: "pushing the release branch or tag to origin failed", next: hint}
+  }
+  if cls == "generated_markdown_lint_failed" || contains(name, "markdown-lint") {
+    return {headline: "the generated release notes failed the repository markdown lint", next: hint}
+  }
+  if cls == "generated_cli_aot_failed" || contains(name, "cli-aot") {
+    return {
+      headline: "the generated CLI bytecode no longer matches the reconciled release version",
+      next: hint,
+    }
+  }
+  if contains(name, "create-release-tag") || contains(name, "verify-release-tag-signature") {
+    return {
+      headline: "creating or verifying the signed release tag failed",
+      next:
+        "Configure Git's signing key, verify the tag against `.github/release-bot-allowed-signers`, then rerun; the tag was not pushed.",
+    }
+  }
+  if contains(name, "release-tag-github-trust")
+    || contains(name, "release-tag-signing-config") {
+    return {
+      headline: "GitHub cannot attribute the release tag signature to the active operator",
+      next:
+        "Inspect the recorded `git config --show-origin --show-scope --get-all user.signingkey` output. Select an existing key whose fingerprint matches one of the reported GitHub-registered fingerprints, then rerun; the tag was not pushed.",
+    }
+  }
+  if contains(name, "create-pr") || contains(name, "auto-merge") {
+    return {
+      headline: "opening (or enabling auto-merge on) the release pull request failed",
+      next:
+        "The release branch, commit, and tag are intact — inspect the `gh` error in the run artifacts and finish the PR manually if needed.",
+    }
+  }
+  if contains(name, "commit") {
+    return {headline: "committing the staged release content failed", next: hint}
+  }
+  // Fallback: lead with the step's own human description when it reads like
+  // prose (recorded_step stores it in `command`); otherwise name the step.
+  const desc = trim(step.command ?? "")
+  const headline = if desc != "" && !contains(desc, "&&") && !starts_with(desc, "git ")
+    && !starts_with(desc, "./")
+    && !starts_with(desc, "harn ") {
+    desc
+  } else {
+    "the `${name}` step failed"
+  }
+  return {headline: headline, next: hint}
+}
+
+/** Convert a command result into the normalized release execution step shape. */
+pub fn recorded_step(
+  name: string,
+  command: string | list<string>,
+  r: CommandResult,
+) -> ReleaseRecordedStep {
+  const command_text = if type_of(command) == "list" {
+    command.join(" ")
+  } else {
+    command
+  }
+  const status = if type_of(r.status) == "string" {
+    r.status
+  } else if r.success {
+    "completed"
+  } else {
+    "failed"
+  }
+  return {
+    name: name,
+    command: command,
+    success: r.success,
+    status: status,
+    // A command that timed out, was killed or never started has no exit
+    // status; the recorded step keeps an integer so every reader stays typed.
+    exit_code: r.exit_code ?? -1,
+    cwd: r.cwd ?? "",
+    stdout: r.stdout,
+    stderr: r.stderr,
+    classification: step_classification(command_text, r),
+    recovery_hint: step_recovery_hint(command_text, r),
+  }
+}
+
+/** Return true if execution contains an unrecovered failed step. */
+pub fn execution_failed(execution: list<dict>?) -> bool {
+  if execution == nil {
+    return false
+  }
+  let recovered_budget_push = false
+  let recovered_after_agent_repair = []
+  for step in execution {
+    if step.name == "push-no-verify-after-green-hook-budget" && step.success {
+      recovered_budget_push = true
+    }
+    if ends_with(step.name, "-after-agent-repair") && step.success {
+      recovered_after_agent_repair = recovered_after_agent_repair
+        + [step.name[0:len(step.name) - len("-after-agent-repair")]]
+    }
+  }
+  for step in execution {
+    if !step.success {
+      if step.classification == "push_hook_budget_exceeded_after_green_tests"
+        && recovered_budget_push {
+        continue
+      }
+      if recovered_after_agent_repair.contains(step.name) {
+        continue
+      }
+      return true
+    }
+  }
+  return false
+}
+
+/** Return the last failed execution step, or nil when all steps succeeded. */
+pub fn last_failed_step(execution: list<dict>?) -> dict? {
+  let failed = nil
+  if execution == nil {
+    return nil
+  }
+  for step in execution {
+    if !step.success {
+      failed = step
+    }
+  }
+  return failed
+}
+
+/**
+ * Return the concrete failure that decided a fan-out result.
+ *
+ * Candidate certification appends cancellation receipts and a join failure
+ * after the lane that actually failed. Those steps describe cleanup and the
+ * aggregate result; they must not hide the actionable lane failure in the
+ * operator summary. Recovery still uses `last_failed_step`, where exact
+ * execution order is load-bearing.
+ */
+pub fn decisive_failed_step(execution: list<dict>?) -> dict? {
+  let decisive = nil
+  if execution == nil {
+    return nil
+  }
+  for step in execution {
+    if step.success {
+      continue
+    }
+    if step.name == "candidate-certification-join"
+      || step.name
+        == "candidate-certification-lane-cancelled"
+      || step.name
+        == "candidate-certification-lane-interrupted" {
+      continue
+    }
+    decisive = step
+  }
+  if decisive != nil {
+    return decisive
+  }
+  return last_failed_step(execution)
+}
