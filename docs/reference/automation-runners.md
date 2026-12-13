@@ -17,3 +17,8 @@ repository choice. Consumers do not declare a separate bump runner. The bump
 workflow drift check refuses missing, changed, malformed or undeclared runner
 inputs. Hosted bump adapters omit the input and use their pinned workflow's
 default.
+
+A repository declared `visibility = "private"` draws every hosted job from a
+limited minute allowance, so its Smart Ship caller carries no scheduled sweep.
+Pull request, review and CI events wake it, and `workflow_dispatch` runs a
+manual sweep.
