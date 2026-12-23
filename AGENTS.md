@@ -149,7 +149,7 @@ Common harness runs:
 
 ```sh
 scripts/with_env.sh harn run --no-sandbox bump_fleet.harn -- --dry-run
-scripts/with_env.sh harn run --no-sandbox bump_fleet.harn -- --only burin-labs/harn-cloud
+scripts/with_env.sh harn run --no-sandbox bump_fleet.harn -- --only burin-labs/harn-openapi
 scripts/with_env.sh harn run --no-sandbox release_harn.harn
 scripts/with_env.sh harn run --no-sandbox release_harn.harn -- --mock --agent --mode audit --no-chat
 scripts/with_env.sh harn run --no-sandbox release_harn.harn -- --mode ship-pr --yes-live-release
