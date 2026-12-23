@@ -22,7 +22,7 @@ markers.
 scripts/with_env.sh harn run --no-sandbox sync_agent_guidance.harn -- --check
 scripts/with_env.sh harn run --no-sandbox sync_agent_guidance.harn -- --dry-run
 scripts/with_env.sh harn run --no-sandbox sync_agent_guidance.harn -- --apply
-scripts/with_env.sh harn run --no-sandbox sync_agent_guidance.harn -- --only harn-cloud
+scripts/with_env.sh harn run --no-sandbox sync_agent_guidance.harn -- --only harn-openapi
 ```
 
 ## Repository scope

@@ -13,7 +13,7 @@ scripts/with_env.sh harn run --no-sandbox bump_fleet.harn -- vX.Y.Z
 scripts/with_env.sh harn run --no-sandbox bump_fleet.harn -- --dry-run
 
 # Run on one repo only.
-scripts/with_env.sh harn run --no-sandbox bump_fleet.harn -- --only burin-labs/harn-cloud
+scripts/with_env.sh harn run --no-sandbox bump_fleet.harn -- --only burin-labs/harn-openapi
 
 # Check fleet-owned package CI adapters without writing them.
 scripts/with_env.sh harn run --no-sandbox sync_package_ci.harn -- --check
