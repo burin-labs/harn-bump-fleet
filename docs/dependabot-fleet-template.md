@@ -37,18 +37,17 @@ cooldown:
   default-days: 7
 ```
 
-Version updates run monthly: one grouped pull request per ecosystem per month
-keeps routine bumps from drowning review and CI. Security updates ignore the
-schedule and still arrive immediately.
+Version updates are off: every block sets `open-pull-requests-limit: 0`.
+Security updates ignore that limit and the schedule, so they still arrive
+immediately. The schedule, cooldown, and grouping apply again if a repo raises
+its limit.
 
 `cooldown` defers freshly-published versions so a compromised release has time
 to be yanked or flagged before Dependabot ever proposes it.
 
-`open-pull-requests-limit: 5` is set on package-ecosystem blocks only. It is
-also Dependabot's default, so stating it on a `github-actions` block is inert
-noise: that block covers a handful of actions and the grouping rule below
-collapses them into a single PR. Package blocks can genuinely reach the cap, so
-there the limit is worth stating where a reader will look for it.
+The limit is not in the organization template, so each repo sets it on the
+`github-actions` block directly after the template's `ignore` list, and on each
+package block it adds.
 
 ## Grouping rule
 
@@ -96,7 +95,7 @@ follow it:
       timezone: "America/Los_Angeles"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 0
     groups:
       npm-minor-patch:
         patterns:
