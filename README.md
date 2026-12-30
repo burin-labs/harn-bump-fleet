@@ -105,3 +105,8 @@ Start with the job you need to do.
   certification identity selects the exact archives used after certification.
 - [Update benchmark](docs/harn-update-benchmark.md). How repair performance is
   measured.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
